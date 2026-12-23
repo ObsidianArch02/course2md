@@ -463,6 +463,29 @@ impl TaskControl {
         }
     }
 
+    /// Reports whether any saved receipt files existed on disk when this task opened.
+    pub fn has_initial_receipts(&self) -> bool {
+        self.0
+            .as_ref()
+            .and_then(|ledger| ledger.with_stems(|index| !index.initial.is_empty()).ok())
+            .unwrap_or(false)
+    }
+
+    /// Looks up a previously completed receipt matching any candidate payload.
+    /// Evaluates `candidates` lazily only when prior receipts exist on disk.
+    pub fn completed_receipt(
+        &self,
+        service: &str,
+        purpose: &str,
+        endpoint: &str,
+        candidates: impl FnOnce() -> Vec<Value>,
+    ) -> std::result::Result<Option<Value>, Failure> {
+        match &self.0 {
+            Some(ledger) => ledger.completed_receipt(service, purpose, endpoint, candidates),
+            None => Ok(None),
+        }
+    }
+
     /// Sends one service request through this task's ledger.
     pub fn request(
         &self,
@@ -664,6 +687,45 @@ impl Ledger {
             .cloned()
             .collect())
     }
+    fn completed_receipt(
+        &self,
+        service: &str,
+        purpose: &str,
+        endpoint: &str,
+        candidates: impl FnOnce() -> Vec<Value>,
+    ) -> std::result::Result<Option<Value>, Failure> {
+        if !self.with_stems(|index| !index.initial.is_empty())? {
+            return Ok(None);
+        }
+        let service_version = self
+            .service_versions
+            .get(service)
+            .cloned()
+            .unwrap_or_else(|| snapshot_id(&digest(endpoint.as_bytes())));
+        let earlier = self.earlier_versions(&service_version)?;
+        let id_of = |version: &str, payload: &Value| {
+            json_digest_object(&[
+                ("service_version", JsonField::Str(version)),
+                ("purpose", JsonField::Str(purpose)),
+                ("endpoint", JsonField::Str(endpoint)),
+                ("payload", JsonField::Value(payload)),
+            ])
+            .map_err(Failure::local)
+        };
+        for payload in candidates() {
+            for version in std::iter::once(&service_version).chain(earlier.iter()) {
+                let id = id_of(version, &payload)?;
+                if self.with_stems(|index| index.initial.contains(&id))?
+                    && let Some(receipt) = self.load(&id)?
+                    && receipt.state == State::Completed
+                {
+                    return Ok(receipt.response);
+                }
+            }
+        }
+        Ok(None)
+    }
+
     #[cfg(test)]
     fn send_described(
         &self,
