@@ -328,6 +328,34 @@ struct FramesCache {
     files: Vec<(String, String)>,
 }
 
+/// Persisted Pass 0 context for a work directory so resumed runs keep identical
+/// proofreading and translation prompts and visual batch boundaries even if Pass 0
+/// failed on the first run and succeeds on resume.
+#[derive(Default, Serialize, Deserialize)]
+struct BriefContext {
+    shared_prefix: String,
+    visual_sections: Vec<usize>,
+}
+
+fn resolve_brief_context(
+    global_brief: Option<&crate::brief::GlobalBrief>,
+    meta: &VideoMeta,
+    section_count: usize,
+) -> BriefContext {
+    match global_brief {
+        Some(brief) => BriefContext {
+            shared_prefix: brief.shared_prefix(meta),
+            visual_sections: brief.visual_sections.clone(),
+        },
+        None => BriefContext {
+            shared_prefix: crate::brief::fallback_prefix(meta),
+            // When Pass 0 fails, fall back to attaching slides for every section
+            // rather than silently degrading vision proofreading to text-only.
+            visual_sections: (0..section_count).collect(),
+        },
+    }
+}
+
 /// The note's document, as its manifest names it.
 fn read_document(note_dir: &Path, manifest: &artifact::Manifest) -> Result<artifact::Document> {
     Ok(serde_json::from_slice(&std::fs::read(
@@ -815,25 +843,84 @@ impl Task<'_> {
                     event.translation = None;
                 }
             }
+        }
+        let capabilities = crate::provider::Capabilities::new();
+        let will_polish = has(Component::Proofreading);
+        let translate_lang = translation_target
+            .filter(|_| has(Component::Proofreading) || has(Component::Translation));
+        let will_translate =
+            translate_lang.is_some_and(|language| needs_translation(&document.sections, language));
+        let will_summarize = has(Component::Summary);
+        let saved_brief_context = if will_polish || will_translate {
+            self.load_brief_context()?
+        } else {
+            None
+        };
+        let needs_brief =
+            will_summarize || ((will_polish || will_translate) && saved_brief_context.is_none());
+        let global_brief = if needs_brief {
+            self.brief_step(
+                &document.sections,
+                &document.meta,
+                will_polish && cfg.llm.vision,
+                will_summarize,
+                &capabilities,
+                &mut outcomes,
+            )
+            .await?
+        } else {
+            None
+        };
+        let brief_context = if will_polish || will_translate {
+            match saved_brief_context {
+                Some(saved) => saved,
+                None => {
+                    let context = resolve_brief_context(
+                        global_brief.as_ref(),
+                        &document.meta,
+                        document.sections.len(),
+                    );
+                    self.save_brief_context(&context)?;
+                    context
+                }
+            }
+        } else {
+            BriefContext::default()
+        };
+        let shared_prefix = brief_context.shared_prefix;
+        let visual_sections: std::collections::BTreeSet<usize> =
+            brief_context.visual_sections.into_iter().collect();
+        if will_polish {
+            job.control.check()?;
             let sections = std::mem::take(&mut document.sections);
-            document.sections = self.polish_step(sections, &mut outcomes).await?;
+            document.sections = self
+                .polish_step(
+                    sections,
+                    &shared_prefix,
+                    &visual_sections,
+                    &capabilities,
+                    &mut outcomes,
+                )
+                .await?;
         }
         // Proofreading rebuilt the paragraphs from the original transcript, so their
         // translation follows it. Alone, translation redoes the saved paragraphs: the
         // batches that finished are the same requests and come back from their receipts.
-        if let Some(language) = translation_target
-            .filter(|_| has(Component::Proofreading) || has(Component::Translation))
-        {
+        if let Some(language) = translate_lang {
             job.control.check()?;
             let sections = std::mem::take(&mut document.sections);
             document.sections = self
-                .translate_step(sections, language, &mut outcomes)
+                .translate_step(
+                    sections,
+                    language,
+                    &shared_prefix,
+                    &capabilities,
+                    &mut outcomes,
+                )
                 .await?;
         }
-        if has(Component::Summary) {
-            document.summary = self
-                .summarize_step(&document.sections, &document.meta, &mut outcomes)
-                .await?;
+        if will_summarize {
+            document.summary = global_brief.map(|brief| brief.summary);
         }
         // A redone AI part that finished nothing more than the note had must not
         // replace what the note had: a failed summary never clears the old one.
@@ -1064,10 +1151,12 @@ impl Task<'_> {
         let ledger_dir = job.dir.join("requests");
         std::fs::create_dir_all(&ledger_dir)?;
         for receipt in crate::dispatch::receipts(prior)? {
-            // Translation is redone with proofreading as well as on its own.
+            // Translation is redone with proofreading as well as on its own;
+            // Pass 0 global brief receipts ("summary") are reused across AI steps.
             let needed = Component::parse(&receipt.purpose).is_some_and(|c| {
                 c.is_ai()
                     && (has(c)
+                        || (c == Component::Summary && components.iter().any(|comp| comp.is_ai()))
                         || (c == Component::Translation
                             && has(Component::Proofreading)
                             && self.cfg.llm.translation_target().is_some()))
@@ -1259,7 +1348,7 @@ impl Task<'_> {
         Ok(cache)
     }
 
-    /// Optional AI work on the assembled note: proofreading, translation, summary.
+    /// Optional AI work on the assembled note: Pass 0 global brief, proofreading, translation.
     async fn enrich(
         &self,
         mut sections: Vec<timeline::Section>,
@@ -1268,16 +1357,67 @@ impl Task<'_> {
     ) -> Result<(Vec<timeline::Section>, Option<summarize::Summary>)> {
         let (llm, control) = (&self.cfg.llm, &self.job.control);
         control.check()?;
+        let capabilities = crate::provider::Capabilities::new();
+        let translate_lang = llm.translation_target();
+        let will_translate =
+            translate_lang.is_some_and(|language| needs_translation(&sections, language));
+        let saved_brief_context = if llm.enabled || will_translate {
+            self.load_brief_context()?
+        } else {
+            None
+        };
+        let needs_brief =
+            llm.summarize || ((llm.enabled || will_translate) && saved_brief_context.is_none());
+        let global_brief = if needs_brief {
+            self.brief_step(
+                &sections,
+                meta,
+                llm.enabled && llm.vision,
+                llm.summarize,
+                &capabilities,
+                outcomes,
+            )
+            .await?
+        } else {
+            None
+        };
+        let brief_context = if llm.enabled || will_translate {
+            match saved_brief_context {
+                Some(saved) => saved,
+                None => {
+                    let context =
+                        resolve_brief_context(global_brief.as_ref(), meta, sections.len());
+                    self.save_brief_context(&context)?;
+                    context
+                }
+            }
+        } else {
+            BriefContext::default()
+        };
+        let shared_prefix = brief_context.shared_prefix;
+        let visual_sections: std::collections::BTreeSet<usize> =
+            brief_context.visual_sections.into_iter().collect();
+        control.check()?;
         if llm.enabled {
-            sections = self.polish_step(sections, outcomes).await?;
+            sections = self
+                .polish_step(
+                    sections,
+                    &shared_prefix,
+                    &visual_sections,
+                    &capabilities,
+                    outcomes,
+                )
+                .await?;
         }
         control.check()?;
-        if let Some(language) = llm.translation_target() {
-            sections = self.translate_step(sections, language, outcomes).await?;
+        if let Some(language) = translate_lang {
+            sections = self
+                .translate_step(sections, language, &shared_prefix, &capabilities, outcomes)
+                .await?;
         }
         control.check()?;
         let summary = if llm.summarize {
-            self.summarize_step(&sections, meta, outcomes).await?
+            global_brief.map(|brief| brief.summary)
         } else {
             None
         };
@@ -1340,23 +1480,102 @@ impl Task<'_> {
         Ok(frames)
     }
 
+    fn load_brief_context(&self) -> Result<Option<BriefContext>> {
+        let path = self.job.dir.join("brief_context.json");
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let bytes = std::fs::read(&path)?;
+        Ok(serde_json::from_slice(&bytes).ok())
+    }
+
+    fn save_brief_context(&self, context: &BriefContext) -> Result<()> {
+        self.write_json("brief_context.json", context)
+    }
+
+    /// Pass 0 global brief: generates summary, glossary, and optional visual section selection.
+    async fn brief_step(
+        &self,
+        sections: &[timeline::Section],
+        meta: &VideoMeta,
+        request_visual: bool,
+        record_summary: bool,
+        capabilities: &crate::provider::Capabilities,
+        outcomes: &mut Outcomes,
+    ) -> Result<Option<crate::brief::GlobalBrief>> {
+        self.job.control.check()?;
+        progress::start(Stage::Summary);
+        let result = summarize::brief_sections(
+            &self.cfg.llm,
+            sections,
+            meta,
+            request_visual,
+            true,
+            &self.job.control,
+            capabilities.clone(),
+        )
+        .await;
+        progress::done(Stage::Summary);
+        match result {
+            Ok(global) => {
+                if record_summary {
+                    outcomes.summary = Outcome::succeeded();
+                }
+                Ok(Some(global))
+            }
+            Err(error) => {
+                if record_summary {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "{}",
+                        tr!("生成摘要未完成 / Summary generation incomplete")
+                    );
+                    outcomes.summary = Outcome::from_error_with_message(
+                        &error,
+                        summarize::failure_message(&error),
+                    );
+                } else {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "全局简报未完成，改用基础标题上下文继续 / Global brief incomplete; continuing with title context"
+                    );
+                }
+                Ok(None)
+            }
+        }
+    }
+
     /// Proofreads off-thread. If the polished body is unreadable, rolls back to the
     /// originals and reports the whole attempt as failed: nothing was kept.
     async fn polish_step(
         &self,
         mut sections: Vec<timeline::Section>,
+        shared_prefix: &str,
+        visual_sections: &std::collections::BTreeSet<usize>,
+        capabilities: &crate::provider::Capabilities,
         outcomes: &mut Outcomes,
     ) -> Result<Vec<timeline::Section>> {
         progress::start(Stage::Llm);
         let original = sections.clone();
-        let (llm, root, control) = (
+        let (llm, root, control, prefix, visual, capabilities) = (
             self.cfg.llm.clone(),
             self.job.dir.clone(),
             self.job.control.clone(),
+            shared_prefix.to_owned(),
+            visual_sections.clone(),
+            capabilities.clone(),
         );
         let (mut sections, mut report) = blocking(move || {
-            crate::llm::polish_sections_report(&mut sections, &root, &llm, &control)
-                .map(|report| (sections, report))
+            crate::llm::polish_sections_with_context(
+                &mut sections,
+                &root,
+                &llm,
+                &prefix,
+                Some(&visual),
+                capabilities,
+                &control,
+            )
+            .map(|report| (sections, report))
         })
         .await?;
         if !artifact::has_readable_body(&sections) {
@@ -1375,18 +1594,11 @@ impl Task<'_> {
         &self,
         mut sections: Vec<timeline::Section>,
         language: &str,
+        shared_prefix: &str,
+        capabilities: &crate::provider::Capabilities,
         outcomes: &mut Outcomes,
     ) -> Result<Vec<timeline::Section>> {
-        let mut sample = String::new();
-        for event in sections.iter().flat_map(|section| &section.speech) {
-            if sample.len() >= LANGUAGE_SAMPLE_CHARS {
-                break;
-            }
-            sample.push_str(&event.text);
-            sample.push(' ');
-        }
-        let detected = crate::language::detect(&sample);
-        if crate::language::already_in(detected, language) {
+        if !needs_translation(&sections, language) {
             tracing::info!(
                 language,
                 "文字已是目标语言，无需翻译 / The transcript is already in the target language; not translating"
@@ -1395,14 +1607,23 @@ impl Task<'_> {
             return Ok(sections);
         }
         progress::start(Stage::Translate);
-        let (llm, control, language) = (
+        let (llm, control, language, prefix, capabilities) = (
             self.cfg.llm.clone(),
             self.job.control.clone(),
             language.to_owned(),
+            shared_prefix.to_owned(),
+            capabilities.clone(),
         );
         let (sections, report) = blocking(move || {
-            crate::llm::translate_sections_report(&mut sections, &llm, &language, &control)
-                .map(|report| (sections, report))
+            crate::llm::translate_sections_with_context(
+                &mut sections,
+                &llm,
+                &language,
+                &prefix,
+                capabilities,
+                &control,
+            )
+            .map(|report| (sections, report))
         })
         .await?;
         outcomes.translation = Outcome {
@@ -1419,34 +1640,19 @@ impl Task<'_> {
         progress::done(Stage::Translate);
         Ok(sections)
     }
+}
 
-    async fn summarize_step(
-        &self,
-        sections: &[timeline::Section],
-        meta: &VideoMeta,
-        outcomes: &mut Outcomes,
-    ) -> Result<Option<summarize::Summary>> {
-        self.job.control.check()?;
-        progress::start(Stage::Summary);
-        let speech = all_speech(sections);
-        match summarize::summarize(&self.cfg.llm, &speech, meta, &self.job.control).await {
-            Ok(summary) => {
-                outcomes.summary = Outcome::succeeded();
-                progress::done(Stage::Summary);
-                Ok(Some(summary))
-            }
-            Err(error) => {
-                tracing::warn!(
-                    error = %format!("{error:#}"),
-                    "{}",
-                    tr!("生成摘要未完成 / Summary generation incomplete")
-                );
-                outcomes.summary =
-                    Outcome::from_error_with_message(&error, summarize::failure_message(&error));
-                Ok(None)
-            }
+fn needs_translation(sections: &[timeline::Section], language: &str) -> bool {
+    let mut sample = String::new();
+    for event in sections.iter().flat_map(|section| &section.speech) {
+        if sample.len() >= LANGUAGE_SAMPLE_CHARS {
+            break;
         }
+        sample.push_str(&event.text);
+        sample.push(' ');
     }
+    let detected = crate::language::detect(&sample);
+    !crate::language::already_in(detected, language)
 }
 
 /// Screenshots are optional: a failure is recorded and the note goes on without them.
@@ -1958,5 +2164,33 @@ mod tests {
         let outcome = super::outcome_from_report(&clean);
         assert_eq!(outcome.status, crate::artifact::Status::Succeeded);
         assert!(outcome.message.is_none());
+    }
+
+    #[test]
+    fn resolve_brief_context_falls_back_to_all_visual_sections_on_failure() {
+        let meta = super::VideoMeta {
+            title: "Lecture 1".into(),
+            uploader: String::new(),
+            duration: 60.0,
+            webpage_url: String::new(),
+            extractor: String::new(),
+            id: String::new(),
+        };
+        let failed = super::resolve_brief_context(None, &meta, 4);
+        assert_eq!(failed.shared_prefix, "视频标题：Lecture 1");
+        assert_eq!(failed.visual_sections, vec![0, 1, 2, 3]);
+
+        // An explicit NONE from a successful brief stays text-only.
+        let none_selected = crate::brief::GlobalBrief {
+            summary: crate::summarize::Summary {
+                tldr: "Overview".into(),
+                key_points: vec![],
+                outline: vec![],
+            },
+            glossary: vec![],
+            visual_sections: vec![],
+        };
+        let succeeded = super::resolve_brief_context(Some(&none_selected), &meta, 4);
+        assert!(succeeded.visual_sections.is_empty());
     }
 }

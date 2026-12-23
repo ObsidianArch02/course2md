@@ -510,6 +510,7 @@ fn clear_work_dir_for_fresh_run(work_dir: &Path, binding: &serde_json::Value) ->
     for file in [
         "transcript.json",
         "screenshots.json",
+        "brief_context.json",
         "timeline.jsonl",
         "asr.jsonl",
         ".asr_done",
@@ -949,6 +950,7 @@ mod tests {
         for file in [
             "transcript.json",
             "screenshots.json",
+            "brief_context.json",
             "timeline.jsonl",
             "asr.jsonl",
             ".asr_done",
@@ -976,6 +978,7 @@ mod tests {
         for cleared in [
             "transcript.json",
             "screenshots.json",
+            "brief_context.json",
             "timeline.jsonl",
             "asr.jsonl",
             ".asr_done",

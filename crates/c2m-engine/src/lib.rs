@@ -5,7 +5,7 @@ pub mod options;
 pub mod pipeline;
 pub mod scene;
 
-use c2m_ai::{llm, summarize};
+use c2m_ai::{brief, llm, provider, summarize};
 use c2m_artifact::{artifact, portable};
 use c2m_asr::{asr, checkpoint, models, npu};
 use c2m_config::{config, llm_settings, settings};
