@@ -23,7 +23,7 @@ fn serve() -> (String, Arc<Mutex<Vec<String>>>) {
         seen.lock()
             .unwrap()
             .push(String::from_utf8_lossy(&req.body).into_owned());
-        let content = r#"{\"segments\":[{\"id\":0,\"text\":\"校对后\"}]}"#;
+        let content = "NO_CHANGES";
         let reply = format!(r#"{{"choices":[{{"message":{{"content":"{content}"}}}}]}}"#);
         let _ = stream.write_all(c2m_test_http::json_response(&reply).as_bytes());
     });
@@ -261,12 +261,6 @@ fn write_receipt(work: &Path, stable_id: &str, state: &str) {
     .unwrap();
 }
 
-fn receipt_state(work: &Path, stable_id: &str) -> String {
-    let path = work.join("requests").join(format!("{stable_id}.json"));
-    let receipt: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    receipt["state"].as_str().unwrap().to_owned()
-}
-
 fn receipt_ids(work: &Path) -> Vec<String> {
     let mut ids: Vec<String> = std::fs::read_dir(work.join("requests"))
         .unwrap()
@@ -279,8 +273,8 @@ fn receipt_ids(work: &Path) -> Vec<String> {
     ids
 }
 
-/// A task begun by 2.0.1 in any interface language finds that version's receipts,
-/// whatever language it resumes in, and new tasks keep 2.0.1's Simplified Chinese ids.
+/// A task begun by 2.0.1–3.0.3 in any interface language replays its completed
+/// legacy JSON receipts after upgrading to Hashline without resending them.
 #[test]
 fn receipts_saved_by_2_0_1_are_found_in_every_language() {
     let _language = language_lock();
@@ -291,67 +285,97 @@ fn receipts_saved_by_2_0_1_are_found_in_every_language() {
         for &(vision, prompt, started_in, former_id) in &FORMER_IDS {
             let settings = former_settings(provider, vision, prompt);
             let case = format!("{provider:?} vision={vision} prompt={prompt} {started_in:?}");
-            let polish = |control: &TaskControl| {
-                llm::polish_sections_report(
-                    &mut former_sections(),
-                    frames.path(),
-                    &settings,
-                    control,
-                )
-                .unwrap()
-            };
 
-            // Completed under 2.0.1: replayed in every language, nothing sent.
+            // Completed under 2.0.1–3.0.3: replayed in every language, nothing sent.
             let work = tempfile::tempdir().unwrap();
             write_receipt(work.path(), former_id, "completed");
             for lang in languages {
                 i18n::set_lang(lang);
                 let control = TaskControl::open(work.path(), ControlSource::default()).unwrap();
-                let report = polish(&control);
+                let mut secs = former_sections();
+                let report =
+                    llm::polish_sections_report(&mut secs, frames.path(), &settings, &control)
+                        .unwrap();
                 assert_eq!(
                     report.succeeded, 2,
                     "{case}, resumed in {lang:?}: {:?}",
                     report.note
                 );
+                assert_eq!(secs[0].speech[0].text, "校对后");
+                assert_eq!(secs[0].speech[1].text, "Second line.");
             }
             assert_eq!(receipt_ids(work.path()), [former_id], "{case}");
         }
     }
+}
 
-    // In flight when 2.0.1 stopped: a new run matches `former_id` and retries in place
-    // rather than deadlocking or creating a duplicate receipt file.
-    for &(vision, prompt, started_in, former_id) in &FORMER_IDS[..4] {
-        let settings = former_settings(LlmProvider::OpenAiCompatible, vision, prompt);
-        let work = tempfile::tempdir().unwrap();
-        write_receipt(work.path(), former_id, "sending");
-        i18n::set_lang(Lang::En);
-        let control = TaskControl::open(work.path(), ControlSource::default()).unwrap();
-        let report =
-            llm::polish_sections_report(&mut former_sections(), frames.path(), &settings, &control)
-                .unwrap();
-        let case = format!("vision={vision} prompt={prompt} {started_in:?}");
-        assert_eq!(report.succeeded, 0, "{case}");
-        assert_eq!(receipt_ids(work.path()), [former_id], "{case}");
-        assert_eq!(receipt_state(work.path(), former_id), "not_sent", "{case}");
-    }
+/// An interrupted 3.0.3 multi-section task replays completed legacy sections and
+/// sends only the remaining sections under Hashline.
+#[test]
+fn partial_legacy_task_replays_completed_section_and_sends_only_remaining() {
+    let _language = language_lock();
+    i18n::set_lang(Lang::ZhHans);
+    let frames = tempfile::tempdir().unwrap();
+    std::fs::write(frames.path().join("slide.jpg"), b"not decoded").unwrap();
+    let (base_url, bodies) = serve();
+    let mut sections = former_sections();
+    sections.push(Section {
+        t: 2.,
+        end: 4.,
+        image: String::new(),
+        speech: vec![TranscriptEvent {
+            start: 2.,
+            end: 4.,
+            text: "unfinished section".into(),
+            raw: None,
+            translation: None,
+        }],
+    });
+    let settings = LlmSettings {
+        base_url,
+        model: "m".into(),
+        api_key: "k".into(),
+        concurrency: 1,
+        ..Default::default()
+    };
+    // Write a legacy receipt for section 0 using the dynamic server's endpoint.
+    let endpoint = format!("{}/chat/completions", settings.base_url);
+    let legacy_system = format!(
+        "{} 输出为 JSON 对象 {{\"segments\":[{{\"id\":序号,\"text\":校对后的文本}}]}}，id 必须与输入一一对应；纯语气词条目的 text 为空字符串。 数学公式、符号与表达式一律写成 LaTeX：行内公式用 $...$ 包围，独立成行的公式用 $$...$$ 包围（如 $f(x)=x^2$、$$\\int_a^b f(x)\\,dx$$）；口述的公式（如“x 的平方”“从 a 到 b 积分”）同样改写为 LaTeX；没有公式时不要添加 $。JSON 字符串里的反斜杠必须写成 \\\\（如 \\\\frac）。",
+        llm::DEFAULT_PROMPT
+    );
+    let legacy_payload = serde_json::json!({
+        "model": "m",
+        "temperature": 0.0,
+        "max_tokens": 16384,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": legacy_system},
+            {"role": "user", "content": [{"type": "text", "text": r#"[{"id":0,"text":"原文"},{"id":1,"text":"second line"}]"#}]}
+        ]
+    });
+    let stable_id = course2md::digest::json_digest(&serde_json::json!({
+        "service_version": "snapshot:former",
+        "purpose": "proofreading",
+        "endpoint": endpoint,
+        "payload": legacy_payload,
+    }))
+    .unwrap();
+    let work = tempfile::tempdir().unwrap();
+    write_receipt(work.path(), &stable_id, "completed");
 
-    // A new task's request has 2.0.1's Simplified Chinese id, in whichever language: the
-    // replays above show the language does not change it. Each send fails and is retried,
-    // so each case runs in one language only.
-    let zh_hans = FORMER_IDS
-        .iter()
-        .filter(|(_, _, lang, _)| *lang == Lang::ZhHans);
-    for (&(vision, prompt, _, former_id), lang) in zh_hans.zip(languages) {
-        i18n::set_lang(lang);
-        let settings = former_settings(LlmProvider::OpenAiCompatible, vision, prompt);
-        let work = tempfile::tempdir().unwrap();
-        let control = TaskControl::open(work.path(), ControlSource::default()).unwrap();
-        let report =
-            llm::polish_sections_report(&mut former_sections(), frames.path(), &settings, &control)
-                .unwrap();
-        assert_eq!(report.succeeded, 0);
-        let case = format!("vision={vision} prompt={prompt} {lang:?}");
-        assert_eq!(receipt_ids(work.path()), [former_id], "{case}");
-        assert_eq!(receipt_state(work.path(), former_id), "not_sent", "{case}");
-    }
+    let control = TaskControl::open(work.path(), ControlSource::default()).unwrap();
+    let report =
+        llm::polish_sections_report(&mut sections, frames.path(), &settings, &control).unwrap();
+    assert_eq!(
+        (report.attempted, report.succeeded, report.failed),
+        (3, 3, 0)
+    );
+    assert_eq!(sections[0].speech[0].text, "校对后");
+    assert_eq!(sections[0].speech[1].text, "Second line.");
+    assert_eq!(sections[1].speech[0].text, "unfinished section");
+    let sent = bodies.lock().unwrap();
+    assert_eq!(sent.len(), 1, "only section 1 should be sent: {sent:?}");
+    assert!(sent[0].contains("unfinished section"));
+    assert!(!sent[0].contains("second line"));
 }
